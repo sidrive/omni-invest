@@ -1,9 +1,19 @@
 """
 THE SCAVENGER — Gold Price Fetcher
-Sumber: logammulia.com
+Sumber: logam-mulia-api (proxy publik open-source, lihat
+https://github.com/iamutaki/logam-mulia-api) — dipilih setelah
+logammulia.com memasang Cloudflare bot-protection yang memblokir semua
+request non-browser (termasuk `requests` Python) dengan 403, walau
+sudah pakai User-Agent browser lengkap. Proxy ini sudah menangani itu di
+sisi mereka lewat Cloudflare Worker sendiri, jadi cukup panggil endpoint
+JSON-nya, tidak perlu scraping HTML lagi.
+
+Endpoint utama: anekalogam (reseller LM Antam resmi, kasih sellPrice +
+buybackPrice sekaligus — sebelumnya buyback_per_gram selalu null karena
+scraper lama tidak pernah mengekstraknya). Fallback ke endpoint
+logammulia (sumber asli, tapi tanpa buyback) kalau anekalogam gagal.
 """
 import requests
-from bs4 import BeautifulSoup
 import json
 import logging
 from datetime import datetime
@@ -13,13 +23,58 @@ from pathlib import Path
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [SCAVENGER-GOLD] %(message)s')
 log = logging.getLogger(__name__)
 
+API_BASE = "https://logam-mulia-api.iamutaki.workers.dev/api/prices"
+
+
+def _pick_1gr_antam(items):
+    """Dari daftar item sumber anekalogam, pilih emas batangan Antam 1 gram
+    yang bukan varian spesial (mis. Certicard) — nama produknya berubah
+    tiap tahun ("LM Antam produksi tahun 2026", dst) jadi jangan cocokkan
+    string persis, cukup exclude varian yang jelas beda SKU."""
+    for it in items:
+        if (
+            it.get("material") == "gold"
+            and it.get("weight") == 1
+            and "certicard" not in (it.get("materialType") or "").lower()
+        ):
+            return it
+    return None
+
+
+def _pick_1gr(items):
+    """Untuk endpoint logammulia (tidak ada buyback) — ambil emas batangan
+    polos 1 gram, exclude varian edisi khusus (Gift Series, Batik, dll)."""
+    exclude_keywords = ("gift", "batik", "karapan")
+    for it in items:
+        if (
+            it.get("material") == "gold"
+            and it.get("weight") == 1
+            and not any(k in (it.get("materialType") or "").lower() for k in exclude_keywords)
+        ):
+            return it
+    return None
+
+
+def _fetch_from_source(source: str, picker):
+    """Ambil & pilih 1 item harga dari salah satu endpoint logam-mulia-api.
+    Raise kalau gagal/tidak ketemu; return (sell, buyback) kalau sukses."""
+    resp = requests.get(f"{API_BASE}/{source}", timeout=15)
+    resp.raise_for_status()
+    payload = resp.json()
+    if not payload.get("success"):
+        raise ValueError(f"API {source} mengembalikan success=false")
+
+    item = picker(payload.get("data") or [])
+    if not item or not item.get("sellPrice"):
+        raise ValueError(f"Tidak ketemu item emas Antam 1gr di sumber {source}")
+
+    return item.get("sellPrice"), item.get("buybackPrice")
+
+
 def fetch_gold_price() -> dict:
     """Ambil harga emas Antam + hitung change dari kemarin"""
-    import json
-    from pathlib import Path
-
     result = {
-        "source": "logammulia.com",
+        "source": None,
         "fetched_at": datetime.now().isoformat(),
         "antam_per_gram": None,
         "buyback_per_gram": None,
@@ -44,46 +99,30 @@ def fetch_gold_price() -> dict:
         except Exception:
             pass
 
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
-    }
+    # Coba anekalogam dulu (ada buyback), fallback ke logammulia (sumber asli).
+    sources = [
+        ("anekalogam", _pick_1gr_antam),
+        ("logammulia", _pick_1gr),
+    ]
+    sell_price = None
+    buyback_price = None
+    last_error = None
+
+    for source_name, picker in sources:
+        try:
+            log.info(f"Fetching harga emas dari logam-mulia-api ({source_name})...")
+            sell_price, buyback_price = _fetch_from_source(source_name, picker)
+            result["source"] = source_name
+            break
+        except Exception as e:
+            last_error = e
+            log.warning(f"⚠️ Sumber {source_name} gagal: {e}")
 
     try:
-        log.info("Fetching harga emas dari logammulia.com...")
-        response = requests.get(
-            "https://www.logammulia.com/id/harga-emas-hari-ini",
-            headers=headers,
-            timeout=15
-        )
-        response.raise_for_status()
-
-        soup = BeautifulSoup(response.text, "lxml")
-        tables = soup.find_all("table")
-        for table in tables:
-            rows = table.find_all("tr")
-            for row in rows:
-                cols = row.find_all("td")
-                if len(cols) >= 2:
-                    text = cols[0].get_text(strip=True)
-                    if text.lower().strip() == "1 gr":
-                        price_text = cols[1].get_text(strip=True)
-                        price_text = price_text.replace("Rp","").replace(".","").replace(",","").strip()
-                        if price_text.isdigit():
-                            result["antam_per_gram"] = int(price_text)
-                            break
-
-        if not result["antam_per_gram"]:
-            price_elements = soup.find_all(
-                class_=lambda c: c and "price" in c.lower()
-            )
-            for el in price_elements:
-                text = el.get_text(strip=True).replace("Rp","").replace(".","").replace(",","").strip()
-                if text.isdigit() and 900000 < int(text) < 5000000:
-                    result["antam_per_gram"] = int(text)
-                    break
-
-        if result["antam_per_gram"]:
-            current = result["antam_per_gram"]
+        if sell_price:
+            result["antam_per_gram"] = sell_price
+            result["buyback_per_gram"] = buyback_price
+            current = sell_price
             result["status"] = "success"
 
             # Hitung change dari harga kemarin
@@ -113,14 +152,12 @@ def fetch_gold_price() -> dict:
             with open(history_path, "w") as f:
                 json.dump(history, f, indent=2)
 
-            log.info(f"✅ Emas: Rp{current:,}/gram | change: {result['change_pct']}%")
+            log.info(f"✅ Emas ({result['source']}): Rp{current:,}/gram | change: {result['change_pct']}%")
         else:
-            result["antam_per_gram"] = 1089000
-            result["change_pct"] = 0.0
-            result["status"] = "fallback"
-            log.warning("⚠️ Scraping gagal, menggunakan harga fallback")
+            raise last_error or ValueError("Semua sumber harga emas gagal")
 
     except Exception as e:
+        result["source"] = "fallback"
         result["error"] = str(e)
         result["antam_per_gram"] = 1089000
         result["change_pct"] = 0.0
