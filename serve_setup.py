@@ -22,6 +22,13 @@ _pipeline_last_run = 0
 _pipeline_running  = False
 PIPELINE_COOLDOWN  = 300
 
+# Status pipeline saat dipicu manual (tombol "Manual Fetch" di dashboard) —
+# dibaca frontend lewat polling /api/run/status karena /api/run sekarang
+# langsung balas begitu thread-nya dimulai, bukan nunggu pipeline selesai
+# (dulu request-nya sinkron & sering timeout di hardware STB yang lebih
+# lambat dari 15 detik axios timeout di frontend).
+_manual_pipeline_status = {"running": False, "started_at": None, "finished_at": None, "error": None}
+
 def get_db():
     if not firebase_admin._apps:
         cred = credentials.Certificate(os.getenv("FIREBASE_KEY_PATH"))
@@ -208,14 +215,55 @@ def save_transaction():
     except Exception as e:
         return jsonify({"status":"error", "message":str(e)}), 500
 
-# ── API: RUN PIPELINE ──
+def _run_pipeline_manual():
+    """Dijalankan di background thread oleh /api/run. Beda dari
+    _trigger_pipeline_async(): tidak kena PIPELINE_COOLDOWN karena ini aksi
+    eksplisit user (tombol "Manual Fetch"), bukan auto-trigger — tapi tetap
+    saling exclude sama trigger otomatis lewat flag _pipeline_running yang
+    sama, supaya tidak ada 2 pipeline jalan bersamaan rebutan resource di
+    hardware yang terbatas."""
+    global _pipeline_last_run, _pipeline_running
+    from datetime import datetime, timezone
+
+    _pipeline_running = True
+    _manual_pipeline_status.update({
+        "running": True,
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "error": None,
+    })
+    try:
+        sys.path.insert(0, PROJECT_DIR)
+        from main import run
+        run()
+        _pipeline_last_run = time.time()
+    except Exception as e:
+        _manual_pipeline_status["error"] = str(e)
+        print(f"[WARN] Manual pipeline error: {e}")
+    finally:
+        _pipeline_running = False
+        _manual_pipeline_status["running"] = False
+        _manual_pipeline_status["finished_at"] = datetime.now(timezone.utc).isoformat()
+
+# ── API: RUN PIPELINE (async — balas langsung, jalan di background) ──
 @app.route("/api/run", methods=["POST"])
 def run_pipeline():
     try:
-        sys.path.insert(0, "/home/sidrive/omni-invest")
-        from main import run
-        run()
-        return jsonify({"status":"ok", "message":"Pipeline selesai"})
+        if _pipeline_running:
+            return jsonify({
+                "status": "ok",
+                "message": "Pipeline lain sedang berjalan, tunggu sebentar...",
+                "already_running": True,
+            })
+        threading.Thread(target=_run_pipeline_manual, daemon=True).start()
+        return jsonify({"status": "ok", "message": "Pipeline dimulai di background"})
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+# ── API: STATUS PIPELINE MANUAL (buat di-polling frontend) ──
+@app.route("/api/run/status", methods=["GET"])
+def get_run_status():
+    try:
+        return jsonify({"status": "ok", "data": _manual_pipeline_status})
     except Exception as e:
         return jsonify({"status":"error", "message":str(e)}), 500
       
