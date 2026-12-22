@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from scavenger.runner import run_scavenger
 from analyst.engine import Analyst
+from analyst.history import save_daily_snapshot
 from messenger.fcm_sender import send_signals, send_daily_summary
 
 log_dir = Path(os.getenv("LOG_DIR", "~/omni-invest/logs")).expanduser()
@@ -53,6 +54,11 @@ def run():
         analyst = Analyst()
         report = analyst.run()
         log.info(f"✅ Analyst selesai — {report['total_signals']} sinyal")
+
+        # ── SNAPSHOT HISTORI PORTFOLIO ──
+        # Upsert snapshot harian (WIB) untuk GET /api/portfolio-history.
+        # Best-effort: gagal di sini tidak menggagalkan pipeline.
+        save_daily_snapshot(report)
     except Exception as e:
         log.error(f"❌ Analyst error: {e}")
         return

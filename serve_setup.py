@@ -508,6 +508,23 @@ def _sync_reksa_mapping(reksa_list: list):
 
     app.logger.info(f"[reksa] REKSA_MAPPING synced: {len(existing)} entri → reksa_mapping.json")
 
+# ── API: PORTFOLIO HISTORY (snapshot harian, kontrak kiosk 1080p) ──
+@app.route("/api/portfolio-history", methods=["GET"])
+def get_portfolio_history():
+    try:
+        # days: default 30, maks 365 (dipotong, bukan error)
+        try:
+            days = int(request.args.get("days", 30))
+        except (TypeError, ValueError):
+            days = 30
+        days = max(1, min(days, 365))
+
+        from analyst.history import load_history
+        data = load_history(days)
+        return jsonify({"status": "ok", "data": data})
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
 # ── API: GOLD HISTORY ──
 @app.route("/api/gold-history", methods=["GET"])
 def get_gold_history():
