@@ -525,6 +525,44 @@ def get_portfolio_history():
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
+# ── API: REKONSILIASI REKSA DANA vs BIBIT (kiosk ops-D tahap 1) ──
+@app.route("/api/reksa-reconcile", methods=["POST"])
+def reksa_reconcile():
+    """Bandingkan posisi reksa dana DB vs input Bibit dari user.
+    mode=preview → hanya laporan delta; mode=apply → perbaiki portfolio.
+    Kontrak UI: PortfolioView → Sinkron Bibit."""
+    try:
+        data = request.get_json() or {}
+        items = data.get("items") or []
+        mode = (data.get("mode") or "preview").lower()
+        if not items:
+            return jsonify({"status": "error", "message": "items kosong"}), 400
+        if mode not in ("preview", "apply"):
+            return jsonify({"status": "error", "message": f"mode tidak dikenal: {mode}"}), 400
+
+        portfolio = _load_portfolio_local()
+        if portfolio is None:
+            return jsonify({"status": "error", "message": "Portfolio tidak ditemukan"}), 404
+
+        from reksa_reconcile import compute_reconcile, apply_updates
+        result = compute_reconcile(portfolio, items)
+
+        applied = False
+        if mode == "apply" and result["updates"]:
+            changed = apply_updates(portfolio, result["updates"])
+            ok = _save_portfolio_local(portfolio)
+            if not ok:
+                return jsonify({"status": "error", "message": "Gagal simpan portfolio lokal"}), 500
+            _sync_firestore_async(portfolio)
+            _sync_reksa_mapping(portfolio.get("reksadana", []))
+            _trigger_pipeline_async()  # report terupdate otomatis
+            applied = True
+            result["summary"]["applied_count"] = changed
+
+        return jsonify({"status": "ok", "data": {**result, "applied": applied}})
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
 # ── API: GOLD HISTORY ──
 @app.route("/api/gold-history", methods=["GET"])
 def get_gold_history():
